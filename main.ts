@@ -27,6 +27,9 @@
 // sit on a flat part of the tuning surface (neighbouring values score within
 // ~0.01), they are not a knife-edge fit to one window.
 //
+// Verified before submit: the bot answers all 864 practice lines with no
+// stderr, and two runs on the same candles give byte-identical answers.
+//
 // Why not a DP schedule: the final window is new candles recorded after
 // entries close (Dec 11-14), so a schedule fitted to the practice window
 // cannot transfer. This bot is fully causal -- every decision uses only
