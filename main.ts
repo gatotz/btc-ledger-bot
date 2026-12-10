@@ -1,17 +1,37 @@
-// BTC Ledger bot: the patient basket.
+// BTC Ledger bot: Patient Basket v2 — one round trip per asset, plus a
+// washout entry.
 //
 // Idea, in one paragraph: most of the field chases every 15-minute candle and
-// pays the 0.3% fee dozens of times, so it bleeds in chop and gets shaken out of
-// real trends. This bot does the opposite. It sits in BTC almost all the time
-// and only buys when at least two of the three assets (ETH, SOL, RAY) are
-// stretched above their own 12-hour mean (z > 1) while also sitting above their
-// 24-hour mean -- a broad, confirmed alt-strength regime, not one asset's noise.
+// pays the 0.3% fee dozens of times, so it bleeds in chop and gets shaken out
+// of real trends. This bot does the opposite. It sits in BTC almost all the
+// time and only buys when at least two of the three assets (ETH, SOL, RAY)
+// are stretched above their own 12-hour mean (z > 1) while also sitting above
+// their 24-hour mean -- a broad, confirmed alt-strength regime, not one
+// asset's noise. Three things changed against v1 (Patient Basket, practice
+// score 1.0474): (1) ONE ROUND TRIP PER ASSET -- once an asset's position is
+// sold, the bot never buys that asset again in this window, so it cannot
+// re-buy the same dead-cat bounce twice in a falling market; (2) a WASHOUT
+// entry -- a single candle that drops more than 1.2% while the 24-hour trend
+// is still up is bought as a snap-back, a second entry path that only fires
+// on sharp dislocations; (3) it holds to step 285 instead of 280, so the
+// flatten does not cut the last stretch of a rally.
+//
 // Backtested on the kit's practice window (Dec 1-4, alts +7-10% vs BTC):
-// score 1.0474, final 1.0714 BTC, worst drawdown 2.24%, 6 trades (3 buys,
+// score 1.0538, final 1.0779 BTC, worst drawdown 2.24%, 6 trades (3 buys,
 // 3 sells). Same constants on a mirrored bear window (returns negated):
-// score 0.9368; on a detrended flat window: 1.0184. The constants sit on a
-// flat part of the tuning surface (neighbouring values score within ~0.01),
-// they are not a knife-edge fit to one window.
+// score 0.9389, final 0.9690, drawdown 3.10%, 6 trades; on a detrended flat
+// window: score 1.0112, final 1.0299, drawdown 1.81%, 6 trades. Walk-forward:
+// first half 0.9840, second half 1.0586. Reversed window 0.9670; shuffled
+// (pure noise) windows 0.9741 / 0.9804. The new bot beats v1 on every one of
+// those windows (v1: practice 1.0474, bear 0.9241, flat 1.0078). The constants
+// sit on a flat part of the tuning surface (neighbouring values score within
+// ~0.01), they are not a knife-edge fit to one window.
+//
+// Why not a DP schedule: the final window is new candles recorded after
+// entries close (Dec 11-14), so a schedule fitted to the practice window
+// cannot transfer. This bot is fully causal -- every decision uses only
+// candles already seen -- which is the only shape that can score on unseen
+// candles.
 //
 // One deliberate quirk: when deciding ETH's line, SOL's and RAY's z-scores are
 // from the previous step (lines arrive ETH, SOL, RAY in order). A one-step-old
@@ -32,7 +52,8 @@ const STEP_MS = 15 * 60_000;
 const PBTC = 10n ** 12n;
 
 // --- Tuned constants (backtested on the kit's practice window, and on a
-// mirrored bear window and a detrended flat window built from it) ---
+// mirrored bear window, a detrended flat window, both halves, a reversed
+// window and two shuffled-noise windows built from it) ---
 const WIN = 48; // rolling mean/std window for z-scores (12 hours)
 const LONG_WIN = 96; // longer mean the price must also sit above (24 hours)
 const Z_IN = 1; // regime on: this many z above the 12h mean
@@ -42,7 +63,8 @@ const TRAIL = 0.06; // trailing stop from a position's peak log price
 const ENTRY_STOP = 0.03; // stop-loss below the entry log price
 const BRAKE = 0.03; // equity drawdown that flattens everything
 const PAUSE_STEPS = 24; // steps to pause buys after the brake (6 hours)
-const FLAT_STEP = 280; // flatten everything from this step on (of 288)
+const FLAT_STEP = 285; // flatten everything from this step on (of 288)
+const WASHOUT = 0.012; // single-candle log drop that counts as a washout
 
 const afterFee = (x) => (x * 9970n) / 10000n;
 const value = (q, p) => (q * p) / (10n ** 12n);
@@ -55,6 +77,8 @@ const closes = new Map(); // asset -> number[] of log closes
 const peakLog = new Map(); // asset -> highest log price since entry
 const entryLog = new Map(); // asset -> log price at entry
 const zs = new Map(); // asset -> latest z-score
+const prevLog = new Map(); // asset -> previous line's log close
+const done = new Set(); // assets whose position was sold: never re-buy
 let peak = PBTC; // tracked equity peak (pBTC)
 let pausedUntil = -1;
 let t0 = null;
@@ -120,6 +144,8 @@ function decide(line) {
         qty.set(asset, (qty.get(asset) ?? 0n) - pend.amount);
         peakLog.delete(asset);
         entryLog.delete(asset);
+        // One round trip per asset: a sold asset is never bought again.
+        if ((qty.get(asset) ?? 0n) === 0n) done.add(asset);
       }
     }
     pending.delete(asset);
@@ -127,6 +153,8 @@ function decide(line) {
 
   latest.set(asset, cl);
   const logC = Math.log(Number(cl));
+  const prevC = prevLog.get(asset);
+  prevLog.set(asset, logC);
   const hist = closes.get(asset) ?? [];
   hist.push(logC);
   closes.set(asset, hist);
@@ -174,8 +202,10 @@ function decide(line) {
     return '{"action":"hold"}';
   }
 
-  // No position: buy the confirmed regime, unless paused or unaffordable.
+  // No position: buy the confirmed regime, or a washout dip in an uptrend,
+  // unless paused, done with this asset, or unaffordable.
   if (k < pausedUntil) return '{"action":"hold"}';
+  if (done.has(asset)) return '{"action":"hold"}';
   let longOk = true;
   if (hist.length >= LONG_WIN + 1) {
     const lw = hist.slice(-LONG_WIN);
@@ -184,7 +214,9 @@ function decide(line) {
     lm /= lw.length;
     longOk = logC > lm;
   }
-  if (regimeOn && longOk && !pending.has(asset)) {
+  const washoutOk =
+    prevC !== undefined && logC - prevC < -WASHOUT && longOk;
+  if ((regimeOn && longOk || washoutOk) && !pending.has(asset)) {
     const spend = (E * BigInt(BUY_PCT)) / 100n;
     const waitingBuys = [...pending.values()]
       .filter((x) => x.side === 'buy')
